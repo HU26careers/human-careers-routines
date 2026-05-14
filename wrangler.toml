@@ -1,0 +1,24 @@
+name = "fathom-webhook-handler"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# R2 bucket for temporarily holding recordings before upload to Simplero.
+# Create the bucket once with: wrangler r2 bucket create new-era-recordings
+[[r2_buckets]]
+binding = "RECORDINGS"
+bucket_name = "new-era-recordings"
+
+# Notification recipient and other non-secret config.
+[vars]
+NOTIFICATION_EMAIL = "contact@humancareers.com"
+FROM_EMAIL = "noreply@humancareers.com"
+SIMPLERO_BASE_URL = "https://human-careers.simplero.com"
+COURSE_URL = "https://human-careers.simplero.com/page/new-era"
+
+# Secrets — set with `wrangler secret put <NAME>`:
+#   FATHOM_API_KEY
+#   FATHOM_WEBHOOK_SECRET
+#   SIMPLERO_API_KEY
+#   ANTHROPIC_API_KEY
+#   RESEND_API_KEY
