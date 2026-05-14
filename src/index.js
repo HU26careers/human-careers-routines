@@ -27,6 +27,14 @@ import {
   sessionDescriptionHtml,
 } from "./templates.js";
 
+const FAKE_TRANSCRIPT = `Eleonora: Welcome everyone to Week 8 of New Era! Today we focus on Personal Brand and Positioning.
+Sofia: I've been thinking about how to position myself after 10 years in finance. It feels scary but exciting.
+Eleonora: That's exactly the energy we want. Your story is your brand. What makes you unique is not just your skills but your journey.
+Maria: I realised this week that I've been hiding my creative side because I thought it wasn't professional enough.
+Eleonora: That's such a powerful insight Maria. The most magnetic personal brands are the ones that integrate ALL of who you are.
+Sofia: I'm going to update my LinkedIn this week and reach out to 3 people in my target industry.
+Eleonora: Perfect Sofia. And remember — visibility is a practice, not a one-time event. See you all next week for Sprint 2!`;
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -35,53 +43,19 @@ export default {
       return new Response("Fathom webhook handler is running.\n", { status: 200 });
     }
 
-    // List recent Fathom calls to find the correct API ID:
-    // GET /list-calls?token=YOUR_WEBHOOK_SECRET
-    if (request.method === "GET" && url.pathname === "/list-calls") {
+    // Full pipeline test (skips Fathom, uses fake transcript + no recording upload):
+    // GET /test?week=8&token=YOUR_WEBHOOK_SECRET
+    if (request.method === "GET" && url.pathname === "/test") {
       const token = url.searchParams.get("token");
+      const week = parseInt(url.searchParams.get("week") || "8", 10);
       if (!token || token !== env.FATHOM_WEBHOOK_SECRET) {
         return new Response("Unauthorized", { status: 401 });
       }
-      const res = await fetch("https://api.fathom.ai/external/v1/meetings?limit=20", {
-        headers: { "X-Api-Key": env.FATHOM_API_KEY, Accept: "application/json" },
-      });
-      const data = await res.json();
-      const calls = (data?.data || data || []).map((c) => ({
-        id: c.id,
-        title: c.title || c.name,
-        date: c.created_at || c.started_at,
+      ctx.waitUntil(runTest(week, env).catch(async (err) => {
+        console.error("Test failed:", err);
+        await safeNotifyError(env, { test: true, week }, err).catch(() => {});
       }));
-      return new Response(JSON.stringify(calls, null, 2), {
-        headers: { "content-type": "application/json" },
-      });
-    }
-
-    // Manual trigger for testing: GET /trigger?callId=XXX&token=YOUR_WEBHOOK_SECRET
-    if (request.method === "GET" && url.pathname === "/trigger") {
-      const token = url.searchParams.get("token");
-      const callId = url.searchParams.get("callId");
-      if (!token || token !== env.FATHOM_WEBHOOK_SECRET) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-      if (!callId) {
-        return new Response("Missing callId", { status: 400 });
-      }
-      let callData;
-      try {
-        callData = await getCall(callId, env.FATHOM_API_KEY);
-      } catch (e) {
-        return new Response(`Failed to fetch call: ${e.message}`, { status: 502 });
-      }
-      const title = callData?.title || callData?.name || "";
-      if (!extractWeekNumber(title)) {
-        return new Response(`Call title "${title}" doesn't look like a New Era call (no week number found).`, { status: 422 });
-      }
-      const syntheticEvent = { type: "transcript.ready", data: callData };
-      ctx.waitUntil(processCall(syntheticEvent, env).catch(async (err) => {
-        console.error("processCall failed:", err);
-        await safeNotifyError(env, syntheticEvent, err).catch(() => {});
-      }));
-      return new Response(`Processing started for "${title}" (Week ${extractWeekNumber(title)}). Check contact@humancareers.com for the notification email.\n`, { status: 202 });
+      return new Response(`Test started for Week ${week}. Check contact@humancareers.com in ~60 seconds.\n`, { status: 202 });
     }
 
     if (request.method !== "POST" || url.pathname !== "/fathom-webhook") {
@@ -129,6 +103,108 @@ export default {
   },
 };
 
+// Test run: uses a fake transcript, skips recording upload.
+async function runTest(weekNumber, env) {
+  const errors = [];
+  const thisWeek = getWeek(weekNumber);
+  const nextWeek = getWeek(weekNumber + 1);
+
+  if (!thisWeek) throw new Error(`No curriculum data for week ${weekNumber}`);
+
+  let content = null;
+  try {
+    content = await generateContent({
+      apiKey: env.ANTHROPIC_API_KEY,
+      weekNumber,
+      weekTheme: thisWeek.theme,
+      nextWeekTheme: nextWeek?.theme || null,
+      transcript: FAKE_TRANSCRIPT,
+    });
+  } catch (e) {
+    errors.push(`Claude generation failed: ${e.message}`);
+  }
+
+  errors.push("TEST MODE: recording upload skipped");
+  const asset = { url: null, adminUrl: null };
+
+  let broadcastDraft = { adminUrl: null };
+  let weeklyDraft = { adminUrl: null };
+
+  if (content) {
+    try {
+      broadcastDraft = await createBroadcastDraft({
+        baseUrl: env.SIMPLERO_BASE_URL,
+        apiKey: env.SIMPLERO_API_KEY,
+        subject: `[TEST] ${broadcastSubject(weekNumber)}`,
+        htmlBody: broadcastEmailHtml({
+          weekNumber,
+          replayHook: content.replay_hook,
+          courseUrl: env.COURSE_URL,
+          mostImportantPowerAction: content.most_important_power_action,
+          whatsappSharePrompt: content.whatsapp_share_prompt,
+        }),
+      });
+    } catch (e) {
+      errors.push(`Broadcast draft failed: ${e.message}`);
+    }
+
+    if (nextWeek) {
+      try {
+        weeklyDraft = await createBroadcastDraft({
+          baseUrl: env.SIMPLERO_BASE_URL,
+          apiKey: env.SIMPLERO_API_KEY,
+          subject: `[TEST] ${weeklyEmailSubject(weekNumber + 1, nextWeek.theme)}`,
+          htmlBody: weeklyEmailHtml({
+            weekNumber,
+            nextWeekNumber: weekNumber + 1,
+            nextWeekTheme: nextWeek.theme,
+            nextWeekDescription: nextWeek.description,
+            openingHook: content.opening_hook,
+            highlights: content.highlights,
+            powerActions: content.power_actions,
+            individualCommitments: content.individual_commitments,
+            nextCallDate: content.next_call_date,
+            closingLine: content.closing_line,
+          }),
+        });
+      } catch (e) {
+        errors.push(`Weekly draft failed: ${e.message}`);
+      }
+    }
+  }
+
+  const sessionDescriptionPreview = content
+    ? sessionDescriptionHtml({
+        weekNumber,
+        weekTheme: thisWeek.theme,
+        sessionDescription: content.session_description,
+        powerActions: content.power_actions,
+      })
+    : "";
+
+  const notificationHtml =
+    notificationEmailHtml({
+      weekNumber,
+      broadcastAdminUrl: broadcastDraft.adminUrl,
+      weeklyAdminUrl: weeklyDraft.adminUrl,
+      assetUrl: null,
+      highlights: content?.highlights || [],
+      individualCommitments: content?.individual_commitments || [],
+      errors,
+    }) +
+    (sessionDescriptionPreview
+      ? `<hr/><h3>Session description (paste into the Simplero lesson page):</h3>${sessionDescriptionPreview}`
+      : "");
+
+  await sendEmail({
+    apiKey: env.RESEND_API_KEY,
+    from: env.FROM_EMAIL,
+    to: env.NOTIFICATION_EMAIL,
+    subject: `[TEST] 🎙️ New Era Week ${weekNumber} — drafts ready`,
+    html: notificationHtml,
+  });
+}
+
 async function processCall(event, env) {
   const errors = [];
   const data = event?.data || event;
@@ -139,14 +215,11 @@ async function processCall(event, env) {
   if (!callId) throw new Error("Webhook payload has no call id");
 
   const weekNumber = extractWeekNumber(title);
-  if (!weekNumber) {
-    throw new Error(`Could not parse week number from title: "${title}"`);
-  }
+  if (!weekNumber) throw new Error(`Could not parse week number from title: "${title}"`);
 
   const thisWeek = getWeek(weekNumber);
   const nextWeek = getWeek(weekNumber + 1);
 
-  // 1. Pull transcript.
   let transcript = "";
   try {
     transcript = await getTranscript(callId, env.FATHOM_API_KEY);
@@ -154,7 +227,6 @@ async function processCall(event, env) {
     errors.push(`Transcript fetch failed: ${e.message}`);
   }
 
-  // 2. Generate structured content with Claude.
   let content = null;
   try {
     content = await generateContent({
@@ -168,7 +240,6 @@ async function processCall(event, env) {
     errors.push(`Claude generation failed: ${e.message}`);
   }
 
-  // 3. Stage recording in R2, then upload to Simplero.
   let asset = { url: null, adminUrl: null };
   if (recordingUrl) {
     try {
@@ -193,24 +264,22 @@ async function processCall(event, env) {
     errors.push("No recording URL in webhook payload");
   }
 
-  // 4. Build & create the two Simplero broadcast drafts.
   let broadcastDraft = { adminUrl: null };
   let weeklyDraft = { adminUrl: null };
 
   if (content) {
     try {
-      const broadcastHtml = broadcastEmailHtml({
-        weekNumber,
-        replayHook: content.replay_hook,
-        courseUrl: env.COURSE_URL,
-        mostImportantPowerAction: content.most_important_power_action,
-        whatsappSharePrompt: content.whatsapp_share_prompt,
-      });
       broadcastDraft = await createBroadcastDraft({
         baseUrl: env.SIMPLERO_BASE_URL,
         apiKey: env.SIMPLERO_API_KEY,
         subject: broadcastSubject(weekNumber),
-        htmlBody: broadcastHtml,
+        htmlBody: broadcastEmailHtml({
+          weekNumber,
+          replayHook: content.replay_hook,
+          courseUrl: env.COURSE_URL,
+          mostImportantPowerAction: content.most_important_power_action,
+          whatsappSharePrompt: content.whatsapp_share_prompt,
+        }),
       });
     } catch (e) {
       errors.push(`Broadcast draft failed: ${e.message}`);
@@ -218,23 +287,22 @@ async function processCall(event, env) {
 
     if (nextWeek) {
       try {
-        const weeklyHtml = weeklyEmailHtml({
-          weekNumber,
-          nextWeekNumber: weekNumber + 1,
-          nextWeekTheme: nextWeek.theme,
-          nextWeekDescription: nextWeek.description,
-          openingHook: content.opening_hook,
-          highlights: content.highlights,
-          powerActions: content.power_actions,
-          individualCommitments: content.individual_commitments,
-          nextCallDate: content.next_call_date,
-          closingLine: content.closing_line,
-        });
         weeklyDraft = await createBroadcastDraft({
           baseUrl: env.SIMPLERO_BASE_URL,
           apiKey: env.SIMPLERO_API_KEY,
           subject: weeklyEmailSubject(weekNumber + 1, nextWeek.theme),
-          htmlBody: weeklyHtml,
+          htmlBody: weeklyEmailHtml({
+            weekNumber,
+            nextWeekNumber: weekNumber + 1,
+            nextWeekTheme: nextWeek.theme,
+            nextWeekDescription: nextWeek.description,
+            openingHook: content.opening_hook,
+            highlights: content.highlights,
+            powerActions: content.power_actions,
+            individualCommitments: content.individual_commitments,
+            nextCallDate: content.next_call_date,
+            closingLine: content.closing_line,
+          }),
         });
       } catch (e) {
         errors.push(`Weekly email draft failed: ${e.message}`);
@@ -242,7 +310,6 @@ async function processCall(event, env) {
     }
   }
 
-  // 5. Session description for the Simplero lesson page.
   const sessionDescriptionPreview = content
     ? sessionDescriptionHtml({
         weekNumber,
@@ -252,7 +319,6 @@ async function processCall(event, env) {
       })
     : "";
 
-  // 6. Notify Eleonora.
   const notificationHtml =
     notificationEmailHtml({
       weekNumber,
