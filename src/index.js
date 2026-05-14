@@ -35,6 +35,27 @@ export default {
       return new Response("Fathom webhook handler is running.\n", { status: 200 });
     }
 
+    // List recent Fathom calls to find the correct API ID:
+    // GET /list-calls?token=YOUR_WEBHOOK_SECRET
+    if (request.method === "GET" && url.pathname === "/list-calls") {
+      const token = url.searchParams.get("token");
+      if (!token || token !== env.FATHOM_WEBHOOK_SECRET) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const res = await fetch("https://api.fathom.ai/external/v1/meetings?limit=20", {
+        headers: { "X-Api-Key": env.FATHOM_API_KEY, Accept: "application/json" },
+      });
+      const data = await res.json();
+      const calls = (data?.data || data || []).map((c) => ({
+        id: c.id,
+        title: c.title || c.name,
+        date: c.created_at || c.started_at,
+      }));
+      return new Response(JSON.stringify(calls, null, 2), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+
     // Manual trigger for testing: GET /trigger?callId=XXX&token=YOUR_WEBHOOK_SECRET
     if (request.method === "GET" && url.pathname === "/trigger") {
       const token = url.searchParams.get("token");
@@ -45,7 +66,6 @@ export default {
       if (!callId) {
         return new Response("Missing callId", { status: 400 });
       }
-      // Fetch call metadata from Fathom to get the title.
       let callData;
       try {
         callData = await getCall(callId, env.FATHOM_API_KEY);
@@ -56,10 +76,7 @@ export default {
       if (!extractWeekNumber(title)) {
         return new Response(`Call title "${title}" doesn't look like a New Era call (no week number found).`, { status: 422 });
       }
-      const syntheticEvent = {
-        type: "transcript.ready",
-        data: callData,
-      };
+      const syntheticEvent = { type: "transcript.ready", data: callData };
       ctx.waitUntil(processCall(syntheticEvent, env).catch(async (err) => {
         console.error("processCall failed:", err);
         await safeNotifyError(env, syntheticEvent, err).catch(() => {});
@@ -84,8 +101,6 @@ export default {
       return new Response("Invalid JSON", { status: 400 });
     }
 
-    // Only act on a transcript-ready event. Fathom sends this when the
-    // transcript (and recording) are fully processed after a call ends.
     const eventType = event?.type || event?.event;
     const isTranscriptReady =
       eventType === "transcript.ready" ||
@@ -102,7 +117,6 @@ export default {
     const data = event?.data || event;
     const title = data?.title || data?.name || "";
     if (!extractWeekNumber(title)) {
-      // Not a New Era call — ignore silently.
       return new Response(null, { status: 204 });
     }
 
@@ -160,7 +174,6 @@ async function processCall(event, env) {
     try {
       const r2Key = `week-${weekNumber}-${callId}.mp4`;
       const recRes = await getRecordingResponse(recordingUrl, env.FATHOM_API_KEY);
-      // Stage in R2 first so the body lives outside the Worker's heap.
       await env.RECORDINGS.put(r2Key, recRes.body, {
         httpMetadata: { contentType: recRes.headers.get("content-type") || "video/mp4" },
       });
@@ -172,7 +185,6 @@ async function processCall(event, env) {
         contentType: staged.httpMetadata?.contentType || "video/mp4",
         recordingStream: staged.body,
       });
-      // Clean up the staged copy once Simplero has it.
       await env.RECORDINGS.delete(r2Key);
     } catch (e) {
       errors.push(`Recording upload failed: ${e.message}`);
@@ -230,8 +242,7 @@ async function processCall(event, env) {
     }
   }
 
-  // 5. Compose the session description (for the Simplero lesson page) and
-  // include it inline in the notification email so Eleonora can paste it in.
+  // 5. Session description for the Simplero lesson page.
   const sessionDescriptionPreview = content
     ? sessionDescriptionHtml({
         weekNumber,
