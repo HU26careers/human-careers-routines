@@ -52,17 +52,28 @@ export default {
       return new Response("Invalid JSON", { status: 400 });
     }
 
-    // Only act on a fully-processed call (recording + transcript ready).
-    // Fathom event names vary slightly across plans; accept the common ones.
+    // Only act on a transcript-ready event. Fathom sends this when the
+    // transcript (and recording) are fully processed after a call ends.
     const eventType = event?.type || event?.event;
-    const isReady =
+    const isTranscriptReady =
+      eventType === "transcript.ready" ||
+      eventType === "transcript.created" ||
       eventType === "meeting.processed" ||
       eventType === "call.completed" ||
       eventType === "recording.ready" ||
       eventType === "meeting.ready";
 
-    if (!isReady) {
-      // ACK without doing anything — we only handle the "ready" event.
+    if (!isTranscriptReady) {
+      // ACK without doing anything — we only handle transcript-ready events.
+      return new Response(null, { status: 204 });
+    }
+
+    // Check the title before spawning background work so we can ACK quickly
+    // without even logging for non-New Era calls.
+    const data = event?.data || event;
+    const title = data?.title || data?.name || "";
+    if (!extractWeekNumber(title)) {
+      // Not a New Era call — ignore silently.
       return new Response(null, { status: 204 });
     }
 
