@@ -1,0 +1,15 @@
+{
+  "name": "fathom-webhook-handler",
+  "version": "1.0.0",
+  "description": "Cloudflare Worker that processes Fathom webhooks for the New Era Career Accelerator: pulls transcript, generates email drafts via Claude, uploads to Simplero, notifies via Resend.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^3.78.0"
+  }
+}
