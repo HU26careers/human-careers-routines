@@ -35,6 +35,38 @@ export default {
       return new Response("Fathom webhook handler is running.\n", { status: 200 });
     }
 
+    // Manual trigger for testing: GET /trigger?callId=XXX&token=YOUR_WEBHOOK_SECRET
+    if (request.method === "GET" && url.pathname === "/trigger") {
+      const token = url.searchParams.get("token");
+      const callId = url.searchParams.get("callId");
+      if (!token || token !== env.FATHOM_WEBHOOK_SECRET) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      if (!callId) {
+        return new Response("Missing callId", { status: 400 });
+      }
+      // Fetch call metadata from Fathom to get the title.
+      let callData;
+      try {
+        callData = await getCall(callId, env.FATHOM_API_KEY);
+      } catch (e) {
+        return new Response(`Failed to fetch call: ${e.message}`, { status: 502 });
+      }
+      const title = callData?.title || callData?.name || "";
+      if (!extractWeekNumber(title)) {
+        return new Response(`Call title "${title}" doesn't look like a New Era call (no week number found).`, { status: 422 });
+      }
+      const syntheticEvent = {
+        type: "transcript.ready",
+        data: callData,
+      };
+      ctx.waitUntil(processCall(syntheticEvent, env).catch(async (err) => {
+        console.error("processCall failed:", err);
+        await safeNotifyError(env, syntheticEvent, err).catch(() => {});
+      }));
+      return new Response(`Processing started for "${title}" (Week ${extractWeekNumber(title)}). Check contact@humancareers.com for the notification email.\n`, { status: 202 });
+    }
+
     if (request.method !== "POST" || url.pathname !== "/fathom-webhook") {
       return new Response("Not found", { status: 404 });
     }
@@ -64,12 +96,9 @@ export default {
       eventType === "meeting.ready";
 
     if (!isTranscriptReady) {
-      // ACK without doing anything — we only handle transcript-ready events.
       return new Response(null, { status: 204 });
     }
 
-    // Check the title before spawning background work so we can ACK quickly
-    // without even logging for non-New Era calls.
     const data = event?.data || event;
     const title = data?.title || data?.name || "";
     if (!extractWeekNumber(title)) {
